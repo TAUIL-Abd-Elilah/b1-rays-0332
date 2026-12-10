@@ -1,0 +1,407 @@
+diff --git a/spiral-fitting/fit_spiral.py b/spiral-fitting/fit_spiral.py
+index a5baee47a..eca73f44d 100644
+--- a/spiral-fitting/fit_spiral.py
++++ b/spiral-fitting/fit_spiral.py
+@@ -197,6 +197,11 @@ class CheckpointVerdict:
+ 
+ def get_env_config_overrides():
+     overrides_json = os.environ.get('FIT_SPIRAL_CONFIG_OVERRIDES')
++    if not overrides_json and os.environ.get('FIT_SPIRAL_CONFIG_OVERRIDES_FILE'):
++        # B1 local patch: Windows caps an environment value at 32,767 characters and the
++        # PHerc0332 settings (799 held-out UUIDs) are ~33,000, so the same JSON comes from a file.
++        with open(os.environ['FIT_SPIRAL_CONFIG_OVERRIDES_FILE'], encoding='utf-8') as f:
++            overrides_json = f.read()
+     if not overrides_json:
+         return {}
+     overrides = json.loads(overrides_json)
+@@ -647,9 +652,42 @@ class PatchAtlas:
+             return self._theta_node_start
+         num_quads = int(self.sampling_atlas.total_valid_cells())
+ 
++        # B1 local speed patch (7 Dec 2026, not in villa; backup C:/WindInf/b1/backup/fit_spiral.py.before_prefetch_1207):
++        # the three native chunk calls below are computed ahead in a thread pool (b1_native_prefetch.py) because the
++        # Windows build of vc_spiral has no OpenMP. The atlas is read at call time and is part of every key, as in the
++        # original closures; results are returned unchanged and in the order requested.
++        from b1_native_prefetch import AheadCache, narrow_int32
++        node_ijs_ahead = AheadCache(
++            lambda atlas, lo, hi: atlas.node_ijs(np.arange(lo, hi, dtype=np.int64)), depth=8)
++        # B1 local speed patch 2 (7 Dec 2026, backup C:/WindInf/b1/backup/fit_spiral.py.before_batch_1207): this PC's
++        # GPU link is PCIe x1 (~1.5 GB/s), so the node ordinals and neighbour pairs uploaded at every refresh travel
++        # as int32 when every value of a chunk fits (checked in the worker threads) and are widened to int64 on the
++        # device: the same int64 tensors as before with half the bytes. Chunks that do not fit stay int64 numpy.
++        tree_ahead = AheadCache(
++            lambda atlas, lo, hi: narrow_int32(atlas.tree_chunk(lo, hi), 'node_ordinals'), depth=8)
++        neighbor_ahead = AheadCache(
++            lambda atlas, cursor, slots: narrow_int32(
++                atlas.neighbor_chunk(cursor, slots), 'node_pairs'), depth=6)
++        theta_device = crossing_map.device
++
++        def _int64_on_device(values):
++            if values.dtype == np.int32:
++                return torch.from_numpy(values).to(theta_device).to(torch.int64)
++            return np.asarray(values, dtype=np.int64)
++
++        def _ahead_ranges(atlas, lo, hi, n):
++            total = int(atlas.total_valid_cells())
++            step = hi - lo
++            keys = []
++            while len(keys) < n and step > 0 and hi < total:
++                lo, hi = hi, min(total, hi + step)
++                keys.append((atlas, lo, hi))
++            return keys
++
+         def get_centres(lo, hi):
+-            resolved = self.sampling_atlas.node_ijs(
+-                np.arange(lo, hi, dtype=np.int64))
++            atlas = self.sampling_atlas
++            lo, hi = int(lo), int(hi)
++            resolved = node_ijs_ahead.get((atlas, lo, hi), _ahead_ranges(atlas, lo, hi, 8))
+             idx = torch.from_numpy(np.asarray(
+                 resolved['patch_indices'], dtype=np.int64))
+             ijs = torch.from_numpy(np.asarray(
+@@ -664,16 +702,22 @@ class PatchAtlas:
+         self._theta_node_ranges = list(zip(begins.tolist(), ends.tolist()))
+ 
+         def tree_chunk(lo, hi):
+-            chunk = self.sampling_atlas.tree_chunk(int(lo), int(hi))
+-            return (np.asarray(chunk['node_ordinals'], dtype=np.int64),
++            atlas = self.sampling_atlas
++            lo, hi = int(lo), int(hi)
++            chunk = tree_ahead.get((atlas, lo, hi), _ahead_ranges(atlas, lo, hi, 8))
++            return (_int64_on_device(chunk['node_ordinals']),
+                     np.asarray(chunk['parent_ordinals'], dtype=np.int64),
+                     np.asarray(chunk['exit_positions'], dtype=np.int64))
+ 
+         def neighbor_chunk(cursor, slot_count):
+-            chunk = self.sampling_atlas.neighbor_chunk(
+-                int(cursor), int(slot_count))
++            atlas = self.sampling_atlas
++            cursor, slot_count = int(cursor), int(slot_count)
++            end = int(atlas.total_valid_cells()) * 4
++            upcoming = [(atlas, c, slot_count)
++                        for c in range(cursor + slot_count, end, slot_count)[:6]]
++            chunk = neighbor_ahead.get((atlas, cursor, slot_count), upcoming)
+             return (int(chunk['next_cursor']),
+-                    np.asarray(chunk['node_pairs'], dtype=np.int64))
++                    _int64_on_device(chunk['node_pairs']))
+ 
+         crossing_map.register_potential_source(
+             start, num_quads, tree_chunk, neighbor_chunk)
+@@ -2168,13 +2212,20 @@ class FitContext:
+                 flat['total'],
+                 lambda lo, hi, points=flat['zyxs']: points[lo:hi])
+             starts = flat['starts_cpu'].numpy()
++            # B1 local speed patch 2 (7 Dec 2026, not in villa; backup
++            # C:/WindInf/b1/backup/fit_spiral.py.before_batch_1207): one register_edges call for all strips instead of
++            # one per strip (181,461 calls, ~8 s per map rebuild here). register_edges works row by row and only
++            # appends, so the same rows in the same order give the same edge table.
++            strip_pairs = []
+             for strip_idx, strip in enumerate(self.unattached_pcl_strips):
+                 node_ids = start + np.arange(
+                     starts[strip_idx], starts[strip_idx + 1], dtype=np.int64)
+                 strip['_theta_node_ids'] = node_ids
+                 if len(node_ids) > 1:
+-                    crossing_map.register_edges(
++                    strip_pairs.append(
+                         np.stack([node_ids[:-1], node_ids[1:]], axis=1))
++            if strip_pairs:
++                crossing_map.register_edges(np.concatenate(strip_pairs, axis=0))
+             for edges in self.unattached_component_edges:
+                 junctions = []
+                 for strip_a, pos_a, strip_b, pos_b in edges:
+@@ -4252,6 +4303,25 @@ class FitContext:
+                 scroll_slices_for_visualisation = None
+                 prediction_slices_for_visualisation = None
+                 quad_label_map = None
++            # B1 local memory patch 4 (7 Dec 2026, not in villa; backup
++            # C:/WindInf/b1/backup/fit_spiral.py.before_release_1207): on a one-shot fit the theta topology (CPU edge
++            # tables, ~10 GB here) and the DT target caches are training-only state; nothing below reads them. Release
++            # them as load_replacement_inputs does, so the final evaluation (~20 GB of packed quad tables) fits beside
++            # the fit on this 32 GB PC. Results are unchanged: only unreferenced memory is freed.
++            if self.interactive_driver is None:
++                self.theta_crossing_map = None
++                if getattr(self, 'dt_target_cache_manager', None) is not None:
++                    self.dt_target_cache_manager.reset()
++                # 4b (7 Dec 22:04): the final checkpoint above already holds the optimiser state; drop its moments and
++                # the gradients (~1 GiB of GPU) so the evaluation's ~12 GiB of quad tensors stay under the 19.2 GiB cap
++                # (the held pass peaked at 18.59 GiB without them; a training process carries them in).
++                optimiser = getattr(self, 'optimiser', None)
++                if optimiser is not None:
++                    optimiser.zero_grad(set_to_none=True)
++                    optimiser.state.clear()
++                gc.collect()
++                if self.device.type == 'cuda':
++                    torch.cuda.empty_cache()
+             progress.begin(
+                 'finalizing', 'Computing satisfaction metrics and outputs')
+             save_overlay_and_print_satisfaction(
+diff --git a/spiral-fitting/losses.py b/spiral-fitting/losses.py
+index 2ce08e3d7..4159e7487 100644
+--- a/spiral-fitting/losses.py
++++ b/spiral-fitting/losses.py
+@@ -232,8 +232,14 @@ def _sample_patch_points(patch_indices, cap, rng, patch_atlas):
+             'vc_spiral.spiral_sampling.PatchSamplingAtlas.sample_patch_points; '
+             'rebuild and install the Spiral native extensions')
+     seed = int(rng.randint(0, np.iinfo(np.int64).max))
+-    sampled = sampling_atlas.sample_patch_points(
+-        np.ascontiguousarray(patch_indices, dtype=np.int64), cap, seed)
++    # B1 local speed patch 3 (7 Dec 2026, not in villa; backup C:/WindInf/b1/backup/losses.py.before_sample_1207):
++    # the Windows build of vc_spiral has no OpenMP, so this per-sample native loop ran on one core (~24 % of a
++    # training step here). The samples are split into contiguous chunks run in a thread pool, the chunk that starts
++    # at sample p called with seed + p: the native loop seeds sample s with splitmix64(seed + s) and writes only its
++    # own rows, so the joined arrays are identical to one call (sampled self-check in b1_native_prefetch.py).
++    from b1_native_prefetch import parallel_sample_patch_points
++    sampled = parallel_sample_patch_points(
++        sampling_atlas, np.ascontiguousarray(patch_indices, dtype=np.int64), cap, seed)
+     return (
+         np.asarray(sampled['ijs'], dtype=np.float32),
+         np.asarray(sampled['counts'], dtype=np.int64),
+diff --git a/spiral-fitting/spiral_helpers.py b/spiral-fitting/spiral_helpers.py
+index 6019b9544..4e724a875 100644
+--- a/spiral-fitting/spiral_helpers.py
++++ b/spiral-fitting/spiral_helpers.py
+@@ -1,3 +1,4 @@
++import atexit
+ import os
+ import time
+ 
+@@ -120,11 +121,52 @@ def scale_and_split_counts(config, z_begin, z_end, count_keys, world_size=None):
+     return scale, num_slices, split_divisor
+ 
+ 
+-def _decimate_ordered_points_min_spacing(points, min_spacing, return_indices=False,
+-                                         force_keep=None):
+-    # force_keep: original indices that must survive regardless of spacing (used to
+-    # keep cross-fiber link endpoints exact). Keeping a few extra, more closely
+-    # spaced points is harmless to the strip/winding losses.
++# B1 local patch (7 Dec 2026, speed only). On this PC these two helpers took about 55 minutes of every fit
++# start: a Python loop calling np.linalg.norm once per fibre line point (about 474 million points) and a dense
++# control-to-line distance matrix per fibre. The fast versions return exactly what the reference versions
++# return. A self-check compares them with the reference on every Nth call and raises on any difference:
++# N comes from B1_SELFCHECK_EVERY, else from the file .b1_selfcheck_every next to this module, else 16;
++# 0 turns the check off. The counts are printed when the process exits.
++
++def _b1_selfcheck_every():
++    value = os.environ.get('B1_SELFCHECK_EVERY')
++    if value is None:
++        try:
++            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
++                                   '.b1_selfcheck_every'), encoding='ascii') as f:
++                value = f.read().strip()
++        except OSError:
++            value = '16'
++    try:
++        return max(0, int(value))
++    except ValueError:
++        return 16
++
++
++_B1_SELFCHECK_EVERY = _b1_selfcheck_every()
++_B1_SELFCHECK_OFFSET = os.getpid()
++_B1_SELFCHECK_STATS = {'decimate_calls': 0, 'decimate_checked': 0,
++                       'control_calls': 0, 'control_checked': 0}
++
++
++def _b1_selfcheck_due(key):
++    _B1_SELFCHECK_STATS[key + '_calls'] += 1
++    every = _B1_SELFCHECK_EVERY
++    return bool(every) and (
++        _B1_SELFCHECK_STATS[key + '_calls'] + _B1_SELFCHECK_OFFSET) % every == 0
++
++
++def _b1_selfcheck_report():
++    if _B1_SELFCHECK_STATS['decimate_calls'] or _B1_SELFCHECK_STATS['control_calls']:
++        print(f'B1 selfcheck (every {_B1_SELFCHECK_EVERY}): {_B1_SELFCHECK_STATS}', flush=True)
++
++
++atexit.register(_b1_selfcheck_report)
++
++
++def _decimate_ordered_points_min_spacing_reference(points, min_spacing, return_indices=False,
++                                                   force_keep=None):
++    # The unchanged original (villa main 20d3626e9), kept as the reference.
+     force_keep = set(force_keep or ())
+     if min_spacing <= 0 or len(points) <= 1:
+         keep = list(range(len(points)))
+@@ -141,6 +183,116 @@ def _decimate_ordered_points_min_spacing(points, min_spacing, return_indices=Fal
+     return points[keep]
+ 
+ 
++def _decimate_keep_fast(points, min_spacing, force_keep):
++    """The indices the reference loop keeps, or None for inputs not covered here.
++
++    A plain-float distance decides every point that is clearly nearer or farther
++    than the spacing. Points within a relative 1e-4 (float32) or 1e-10 (float64)
++    of it, and non-finite ones, are decided by the reference expression itself,
++    np.linalg.norm(points[i] - points[last]) >= min_spacing. The reference's own
++    rounding (float32 subtraction, dot and sqrt) stays below 1e-6 relative, so the
++    two can only disagree inside that band, where the reference decides.
++    """
++    if (not isinstance(points, np.ndarray) or points.ndim != 2
++            or points.shape[1] != 3 or len(points) < 2):
++        return None
++    if points.dtype == np.float32:
++        eps = 1e-4
++    elif points.dtype == np.float64:
++        eps = 1e-10
++    else:
++        return None
++    spacing = float(min_spacing)
++    lo2 = (spacing * (1.0 - eps)) ** 2
++    hi2 = (spacing * (1.0 + eps)) ** 2
++    norm = np.linalg.norm
++    rows = points.tolist()
++    keep = [0]
++    last = 0
++    lx, ly, lz = rows[0]
++    for i in range(1, len(rows)):
++        x, y, z = rows[i]
++        if i not in force_keep:
++            dx = x - lx
++            dy = y - ly
++            dz = z - lz
++            d2 = dx * dx + dy * dy + dz * dz
++            if d2 < lo2:
++                continue
++            if not d2 >= hi2 and not norm(points[i] - points[last]) >= min_spacing:
++                continue
++        keep.append(i)
++        last = i
++        lx, ly, lz = x, y, z
++    return keep
++
++
++def _decimate_ordered_points_min_spacing(points, min_spacing, return_indices=False,
++                                         force_keep=None):
++    # force_keep: original indices that must survive regardless of spacing (used to
++    # keep cross-fiber link endpoints exact). Keeping a few extra, more closely
++    # spaced points is harmless to the strip/winding losses.
++    force_keep = set(force_keep or ())
++    if min_spacing <= 0 or len(points) <= 1:
++        keep = list(range(len(points)))
++        return (points, np.asarray(keep, dtype=np.int64)) if return_indices else points
++
++    keep = _decimate_keep_fast(points, min_spacing, force_keep)
++    if keep is None:
++        return _decimate_ordered_points_min_spacing_reference(
++            points, min_spacing, return_indices=return_indices, force_keep=force_keep)
++    if _b1_selfcheck_due('decimate'):
++        _, reference = _decimate_ordered_points_min_spacing_reference(
++            points, min_spacing, return_indices=True, force_keep=force_keep)
++        if reference.tolist() != keep:
++            raise RuntimeError(
++                'B1 selfcheck: fast decimation differs from the reference '
++                f'({len(keep)} vs {len(reference)} of {len(points)} points kept)')
++        _B1_SELFCHECK_STATS['decimate_checked'] += 1
++    if return_indices:
++        return points[keep], np.asarray(keep, dtype=np.int64)
++    return points[keep]
++
++
++def _fiber_control_line_indices_reference(control_xyz, line_xyz):
++    # The unchanged original computation, kept as the reference.
++    squared_distances = (
++        (line_xyz[None, :, :] - control_xyz[:, None, :]) ** 2).sum(axis=-1)
++    return squared_distances.argmin(axis=1)
++
++
++def _fiber_control_line_indices_fast(control_xyz, line_xyz):
++    """The reference's argmin indices, or None for inputs not covered here.
++
++    A control equal to a line point has squared distance 0, the smallest
++    possible, so argmin returns the first index holding it: the first equal line
++    point. A control with no equal point gets the reference row computation.
++    Non-finite values (argmin returns the first NaN) and nonzero values below
++    1e-12 (a nonzero difference could square to 0) are left to the reference.
++    """
++    if (not isinstance(control_xyz, np.ndarray) or not isinstance(line_xyz, np.ndarray)
++            or control_xyz.ndim != 2 or line_xyz.ndim != 2
++            or control_xyz.shape[1] != line_xyz.shape[1]
++            or control_xyz.dtype != line_xyz.dtype
++            or control_xyz.dtype not in (np.float32, np.float64)):
++        return None
++    if not (np.isfinite(line_xyz).all() and np.isfinite(control_xyz).all()):
++        return None
++    if (((line_xyz != 0) & (np.abs(line_xyz) < 1e-12)).any()
++            or ((control_xyz != 0) & (np.abs(control_xyz) < 1e-12)).any()):
++        return None
++    first = {}
++    for index, row in enumerate(map(tuple, line_xyz.tolist())):
++        first.setdefault(row, index)
++    out = np.empty(len(control_xyz), dtype=np.intp)
++    for c, row in enumerate(map(tuple, control_xyz.tolist())):
++        index = first.get(row)
++        if index is None:
++            index = ((line_xyz - control_xyz[c]) ** 2).sum(axis=-1).argmin()
++        out[c] = index
++    return out
++
++
+ def fiber_control_span(control_xyz, line_xyz):
+     """The fiber polyline fitted against, trimmed to its control-point span.
+ 
+@@ -155,9 +307,20 @@ def fiber_control_span(control_xyz, line_xyz):
+     if not num_control_points:
+         return line_xyz, 0, np.empty(0, dtype=np.int64)
+     if len(line_xyz) >= num_control_points and num_control_points >= 1:
+-        squared_distances = (
+-            (line_xyz[None, :, :] - control_xyz[:, None, :]) ** 2).sum(axis=-1)
+-        control_line_indices = squared_distances.argmin(axis=1)
++        control_line_indices = None
++        if num_control_points * len(line_xyz) > 20000:
++            control_line_indices = _fiber_control_line_indices_fast(control_xyz, line_xyz)
++            if control_line_indices is not None and _b1_selfcheck_due('control'):
++                reference = _fiber_control_line_indices_reference(control_xyz, line_xyz)
++                if (reference.dtype != control_line_indices.dtype
++                        or not np.array_equal(reference, control_line_indices)):
++                    raise RuntimeError(
++                        'B1 selfcheck: fast control mapping differs from the reference '
++                        f'({num_control_points} controls, {len(line_xyz)} line points)')
++                _B1_SELFCHECK_STATS['control_checked'] += 1
++        if control_line_indices is None:
++            control_line_indices = _fiber_control_line_indices_reference(
++                control_xyz, line_xyz)
+         span_begin = int(control_line_indices.min())
+         span_end = int(control_line_indices.max())
+         return (line_xyz[span_begin:span_end + 1], span_begin,
+diff --git a/vc_object_store/src/PackedTrackStore.cpp b/vc_object_store/src/PackedTrackStore.cpp
+index 278627db9..8c35a696c 100644
+--- a/vc_object_store/src/PackedTrackStore.cpp
++++ b/vc_object_store/src/PackedTrackStore.cpp
+@@ -90,8 +90,15 @@ std::filesystem::path resolvePackedTrackStore(const std::filesystem::path& input
+     for (const auto* suffix : {"", ".db", ".dat", ".dir", ".bak", ".pag"}) {
+         const fs::path backing(logical.string() + suffix);
+         if (!fs::is_regular_file(backing) || !seen.insert(fs::canonical(backing)).second) continue;
++#ifdef _WIN32
++        // B1 local patch: MSVC's file_clock has no to_sys. Its ticks are 100 ns from 1601-01-01 (FILETIME);
++        // give Unix-epoch nanoseconds as Python's os.stat().st_mtime_ns does on Windows.
++        const long long ns = (static_cast<long long>(fs::last_write_time(backing).time_since_epoch().count())
++                              - 116444736000000000LL) * 100LL;
++#else
+         const auto modified = std::chrono::file_clock::to_sys(fs::last_write_time(backing));
+         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(modified.time_since_epoch()).count();
++#endif
+         actual.push_back({backing.filename().string(), fs::file_size(backing), ns});
+     }
+     std::sort(actual.begin(), actual.end());
+diff --git a/vc_reader/src/cpp/transforms/validate.hpp b/vc_reader/src/cpp/transforms/validate.hpp
+index ae62e9623..e15d45944 100644
+--- a/vc_reader/src/cpp/transforms/validate.hpp
++++ b/vc_reader/src/cpp/transforms/validate.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ // Checks of a transform's configuration, independent of any sample. Pipeline runs
+ // them over its whole program, so every caller gets them however it built a transform.
++#include <type_traits>
+ #include "ops/channel_misalignment.hpp"
+ #include "ops/distance_transform.hpp"
+ #include "ops/foreground_crop.hpp"
+@@ -28,7 +29,7 @@ inline void check(const ReferenceVolume& reference) {
+     require(product(reference.shape) > 0, "reference must be nonempty");
+     const auto& values = reference.values;
+     require(values.shape == reference.shape && values.kind == 'f' && reference.wide == (values.bytes == 8), "reference must be float32 or float64");
+-    values.typed([&](const auto* data) { for (std::size_t i = 0; i < values.size(); ++i) require(std::isfinite(data[i]), "reference must be finite"); });
++    values.typed([&](const auto* data) { using V = std::remove_cv_t<std::remove_pointer_t<decltype(data)>>; if constexpr (std::is_floating_point_v<V>) { for (std::size_t i = 0; i < values.size(); ++i) require(std::isfinite(data[i]), "reference must be finite"); } });
+ }
+ // A reference holding its own copy of the values.
+ inline ReferenceVolume reference_volume(const Array& values) {
