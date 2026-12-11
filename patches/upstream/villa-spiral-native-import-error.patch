@@ -1,0 +1,218 @@
+From bb64598532bbb6b573938fa205b2861382383032 Mon Sep 17 00:00:00 2001
+From: TAUIL Abd Elilah <100880820+TAUIL-Abd-Elilah@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:56:23 +0000
+Subject: [PATCH] spiral-fitting: say why vc_spiral.spiral_sampling is missing
+
+fit_spiral.py puts spiral-fitting/ first on sys.path, and the source folder
+spiral-fitting/vc_spiral/ holds only __init__.py, so it hides a
+non-editable install of the compiled package. load_spiral_sampling()
+swallowed the ImportError, and the fit stopped only when it built the patch
+sampler, after reading its inputs (3 h 12 min on our first PHerc0332 start,
+which included a one-time link refresh), with
+"rebuild and install the Spiral native extensions", which does not help.
+
+Keep the ImportError and add it to the three "requires
+vc_spiral.spiral_sampling" errors, naming a source vc_spiral/ without
+compiled modules when that is the cause. FitContext also logs the reason
+at its start, so the cause shows in the first lines of a long run.
+---
+ spiral-fitting/fit_spiral.py                  | 15 ++++-
+ spiral-fitting/satisfaction_metrics.py        |  5 +-
+ spiral-fitting/spiral_sampling.py             | 34 +++++++++-
+ .../test_spiral_sampling_import_error.py      | 67 +++++++++++++++++++
+ 4 files changed, 115 insertions(+), 6 deletions(-)
+ create mode 100644 spiral-fitting/tests/test_spiral_sampling_import_error.py
+
+diff --git a/spiral-fitting/fit_spiral.py b/spiral-fitting/fit_spiral.py
+index a5baee47a4..6056c9200e 100644
+--- a/spiral-fitting/fit_spiral.py
++++ b/spiral-fitting/fit_spiral.py
+@@ -70,7 +70,7 @@ def _startup_resource_suffix(started_at=None):
+ from lasagna_source import load_lasagna_source
+ from checkpoint_io import load_checkpoint_cpu, model_state_sha256
+ from fiber_direction_samples import load_fiber_direction_samples
+-from spiral_sampling import load_spiral_sampling
++from spiral_sampling import load_spiral_sampling, spiral_sampling_unavailable_reason
+ from geom_utils import bilinear_atlas_lookup, grid_sample_border, interp1d
+ from pcl_views import (
+     _UnattachedPclStripList,
+@@ -319,7 +319,8 @@ def _make_patch_sampling_atlas(masks):
+     if atlas_type is None:
+         raise RuntimeError(
+             'Patch sampling requires vc_spiral.spiral_sampling.PatchSamplingAtlas; '
+-            'rebuild and install the Spiral native extensions')
++            'rebuild and install the Spiral native extensions ('
++            + spiral_sampling_unavailable_reason() + ')')
+     atlas = atlas_type(masks)
+     required = (
+         'sample_patch_points', 'valid_counts', 'total_valid_cells',
+@@ -497,7 +498,8 @@ def satisfaction_atlas(self, z_begin, z_end):
+             raise RuntimeError(
+                 'Packed satisfaction requires '
+                 'vc_spiral.spiral_sampling.PatchSatisfactionAtlas; rebuild the '
+-                'Spiral native extensions')
++                'Spiral native extensions ('
++                + spiral_sampling_unavailable_reason() + ')')
+         masks = [np.ascontiguousarray(
+             patch.valid_quad_mask.cpu().numpy(), dtype=bool)
+             for patch in self._patches]
+@@ -1061,6 +1063,13 @@ def __init__(self, config, *, scroll, paths, interactive_driver=None,
+         # outcomes, constraint counts); the CLI prints them, a resident
+         # session also publishes them.
+         self.input_log = input_log or print
++        if load_spiral_sampling() is None:
++            # Patch sampling needs the native module but only fails once the
++            # inputs are read, which can take hours: say why at the start.
++            self.input_log(
++                'warning: vc_spiral.spiral_sampling is unavailable ('
++                + spiral_sampling_unavailable_reason()
++                + '); a fit with patches will stop when it builds the patch sampler')
+         self.progress = progress
+         self.resume_path = resume_path or None
+         self.out_base_dir = out_base_dir if out_base_dir is not None else './out'
+diff --git a/spiral-fitting/satisfaction_metrics.py b/spiral-fitting/satisfaction_metrics.py
+index c10327613d..4f139bc4f1 100644
+--- a/spiral-fitting/satisfaction_metrics.py
++++ b/spiral-fitting/satisfaction_metrics.py
+@@ -21,7 +21,7 @@
+ )
+ from tracks import get_track_satisfied_counts_in_chunks
+ from visualization import save_overlay
+-from spiral_sampling import load_spiral_sampling
++from spiral_sampling import load_spiral_sampling, spiral_sampling_unavailable_reason
+ 
+ 
+ # Thresholds defining the patch-satisfaction metrics.
+@@ -126,7 +126,8 @@ def satisfaction_atlas(self, z_begin, z_end):
+         if atlas_type is None:
+             raise RuntimeError(
+                 'Packed satisfaction requires '
+-                'vc_spiral.spiral_sampling.PatchSatisfactionAtlas')
++                'vc_spiral.spiral_sampling.PatchSatisfactionAtlas ('
++                + spiral_sampling_unavailable_reason() + ')')
+         masks = [np.ascontiguousarray(
+             patch.valid_quad_mask.cpu().numpy(), dtype=bool)
+             for patch in self.patches]
+diff --git a/spiral-fitting/spiral_sampling.py b/spiral-fitting/spiral_sampling.py
+index be8e189e19..560370a5bc 100644
+--- a/spiral-fitting/spiral_sampling.py
++++ b/spiral-fitting/spiral_sampling.py
+@@ -2,12 +2,44 @@
+ 
+ import importlib
+ import os
++import sys
++
++_import_error = None
+ 
+ 
+ def load_spiral_sampling():
++    global _import_error
+     if os.environ.get('VC_DISABLE_NATIVE_SPIRAL_SAMPLING') == '1':
+         return None
+     try:
+         return importlib.import_module('vc_spiral.spiral_sampling')
+-    except ImportError:
++    except ImportError as error:
++        _import_error = error
+         return None
++
++
++def spiral_sampling_unavailable_reason():
++    """Explain why load_spiral_sampling() returned None, for error messages."""
++    if os.environ.get('VC_DISABLE_NATIVE_SPIRAL_SAMPLING') == '1':
++        return 'VC_DISABLE_NATIVE_SPIRAL_SAMPLING=1 is set'
++    module = sys.modules.get('vc_spiral.spiral_sampling')
++    if module is not None:
++        return f'{getattr(module, "__file__", module)} is an older build'
++    if _import_error is None:
++        return 'vc_spiral.spiral_sampling was not imported'
++    reason = f'importing it failed: {_import_error!r}'
++    package = sys.modules.get('vc_spiral')
++    package_dir = os.path.dirname(getattr(package, '__file__', None) or '')
++    try:
++        names = os.listdir(package_dir) if package_dir else []
++    except OSError:
++        names = []
++    if package_dir and not any(
++            name.startswith('spiral_sampling.') and name.endswith(('.so', '.pyd'))
++            for name in names):
++        reason += (
++            f'. vc_spiral was imported from {package_dir}, which holds no compiled '
++            'modules. The fitter puts spiral-fitting/ first on sys.path, so its '
++            'source vc_spiral/ hides a non-editable install; install Spiral '
++            'editable as its README does (uv sync, or pip install -e .)')
++    return reason
+diff --git a/spiral-fitting/tests/test_spiral_sampling_import_error.py b/spiral-fitting/tests/test_spiral_sampling_import_error.py
+new file mode 100644
+index 0000000000..6e40c8372f
+--- /dev/null
++++ b/spiral-fitting/tests/test_spiral_sampling_import_error.py
+@@ -0,0 +1,67 @@
++"""A missing vc_spiral.spiral_sampling says why it is missing.
++
++fit_spiral.py puts spiral-fitting/ first on sys.path, and spiral-fitting/vc_spiral/
++holds only __init__.py, so it hides a non-editable install of the compiled
++package. The patch sampler is built only after the inputs are read; its error
++must name the cause instead of only asking for a rebuild.
++"""
++
++import os
++import subprocess
++import sys
++import textwrap
++from pathlib import Path
++
++SPIRAL_DIR = Path(__file__).resolve().parents[1]
++
++
++def _run(code, tmp_path, env_extra=None):
++    shadow = tmp_path / 'vc_spiral'
++    shadow.mkdir()
++    (shadow / '__init__.py').write_text('"""source folder without compiled modules"""\n')
++    env = {key: value for key, value in os.environ.items()
++           if key != 'VC_DISABLE_NATIVE_SPIRAL_SAMPLING'}
++    env.update(env_extra or {})
++    prelude = (
++        'import sys\n'
++        f'sys.path[:0] = [{str(tmp_path)!r}, {str(SPIRAL_DIR)!r}]\n')
++    return subprocess.run(
++        [sys.executable, '-c', prelude + textwrap.dedent(code)],
++        env=env, capture_output=True, text=True, timeout=600)
++
++
++def test_reason_names_a_shadowing_source_folder(tmp_path):
++    result = _run('''
++        from spiral_sampling import load_spiral_sampling, spiral_sampling_unavailable_reason
++        assert load_spiral_sampling() is None
++        print(spiral_sampling_unavailable_reason())
++    ''', tmp_path)
++    assert result.returncode == 0, result.stderr
++    assert 'ModuleNotFoundError' in result.stdout
++    assert str(tmp_path / 'vc_spiral') in result.stdout
++    assert 'holds no compiled modules' in result.stdout
++    assert 'pip install -e .' in result.stdout
++
++
++def test_reason_names_the_disable_switch(tmp_path):
++    result = _run('''
++        from spiral_sampling import load_spiral_sampling, spiral_sampling_unavailable_reason
++        assert load_spiral_sampling() is None
++        print(spiral_sampling_unavailable_reason())
++    ''', tmp_path, {'VC_DISABLE_NATIVE_SPIRAL_SAMPLING': '1'})
++    assert result.returncode == 0, result.stderr
++    assert 'VC_DISABLE_NATIVE_SPIRAL_SAMPLING=1' in result.stdout
++
++
++def test_patch_sampler_error_carries_the_reason(tmp_path):
++    result = _run('''
++        import numpy as np
++        import fit_spiral
++        try:
++            fit_spiral._make_patch_sampling_atlas([np.ones((4, 4), dtype=bool)])
++        except RuntimeError as error:
++            print(error)
++    ''', tmp_path)
++    assert result.returncode == 0, result.stderr
++    assert 'requires vc_spiral.spiral_sampling.PatchSamplingAtlas' in result.stdout
++    assert 'holds no compiled modules' in result.stdout

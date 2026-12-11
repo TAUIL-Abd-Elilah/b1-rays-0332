@@ -107,6 +107,28 @@ Does windcon's public winding-model ray store (`store_core230`) raise the team's
 - Speed: about 72 s per 100 steps (control stage b). The card sits on PCIe Gen4 x1.
 - Runner: `scripts/run_b1.py`, a port of the `fit` and `score` modes of the team's `run_main.sh`.
 
+### Two more fixes for villa (`patches/upstream/`)
+
+villa allows three open pull requests per contributor, and #2927, #2928 and #2929 are open, so these two are
+published here as `git am` patches instead. Each is one commit on the `TAUIL-Abd-Elilah/villa` branch of the same
+name, with its full description in the commit message. Both apply to villa main f182f60bd (11 Dec 2026) and to
+20d3626e9.
+
+- `villa-vc-reader-isfinite-windows.patch`: `vc_reader` builds on Windows again. `validate.hpp` calls
+  `std::isfinite` on every element type, and with the MSVC STL that call is ambiguous for integers (8 errors with
+  clang-cl 22, C2668 with cl 19.40). The loop now runs only for floating types; the line above already requires a
+  float32/float64 reference, so behaviour is unchanged. This is the same change as the `validate.hpp` hunk of
+  `villa-20d3626e9-b1-local.patch`, so apply one or the other, not both.
+- `villa-spiral-native-import-error.patch`: when `vc_spiral.spiral_sampling` cannot be imported, the fit says why in
+  its first log line and in the error. `fit_spiral.py` puts `spiral-fitting/` first on `sys.path`, and the source
+  `vc_spiral/` folder (only `__init__.py`) hides a non-editable install; on our first PHerc0332 start the fit read
+  its inputs for 3 h 12 min and then stopped with "rebuild and install", which does not help. Adds
+  `tests/test_spiral_sampling_import_error.py` (3 passed on Windows).
+
+```
+git am /path/to/b1-rays-0332/patches/upstream/villa-spiral-native-import-error.patch
+```
+
 ## Credit
 
 - Ray store, core filter (radius 230) and ray weight 36: windcon (Pray Apostel), MIT.
